@@ -10,6 +10,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 BBT_ENDPOINT = "http://localhost:23119/better-bibtex/json-rpc"
+ZOTERO_API_BASE = "http://localhost:23119/api"
 
 def bbt_call(method, params=None):
     """Make a JSON-RPC call to Better BibTeX"""
@@ -34,19 +35,155 @@ def bbt_call(method, params=None):
     except Exception as e:
         return None, {"message": str(e)}
 
+def get_item_by_zotero_api(item_key, lib_id=None):
+    """Get item from Zotero API by item key (HYBRID APPROACH)
+
+    Uses Zotero 7's local API for direct item key lookups.
+    This is faster and more reliable than searching via BBT.
+
+    Args:
+        item_key: Zotero item key (e.g., 'BQXYEY9E', 'VZ9JRQX6')
+        lib_id: Library ID (defaults to '0' for local library)
+
+    Returns:
+        Tuple of (item_data, error) where item_data is in Zotero format (not CSL-JSON)
+    """
+    if lib_id is None:
+        lib_id = "2217144"  # Default user library
+
+    url = f"{ZOTERO_API_BASE}/users/{lib_id}/items/{item_key}"
+
+    try:
+        logger.info(f"Fetching item from Zotero API: {item_key}")
+        resp = requests.get(url, timeout=10)
+
+        if resp.status_code == 404:
+            return None, {"message": f"Item not found: {item_key}"}
+
+        resp.raise_for_status()
+        return resp.json(), None
+
+    except requests.exceptions.ConnectionError:
+        return None, {"message": "Cannot connect to Zotero. Is it running?"}
+    except requests.exceptions.Timeout:
+        return None, {"message": "Zotero request timed out"}
+    except Exception as e:
+        return None, {"message": str(e)}
+
+def format_scannable_cite_from_zotero_api(item_data):
+    """Format Zotero API response as scannable cite
+
+    Args:
+        item_data: Item in Zotero API format (has 'data', 'library', 'key' fields)
+
+    Returns:
+        Scannable cite string in exact ODF format
+    """
+    data = item_data.get('data', {})
+    library = item_data.get('library', {})
+
+    # Extract creators
+    creators = data.get('creators', [])
+    if creators:
+        first_creator = creators[0]
+        last_name = first_creator.get('lastName', 'Unknown')
+
+        if len(creators) > 2:
+            # 3+ authors: "Author et al." (NO comma before et al.)
+            author_str = f"{last_name} et al."
+        elif len(creators) == 2:
+            # 2 authors: "Author1 and Author2" (use "and" not "&")
+            second = creators[1].get('lastName', '')
+            author_str = f"{last_name} and {second}"
+        else:
+            # 1 author: just the name
+            author_str = last_name
+    else:
+        author_str = 'Unknown'
+
+    # Extract year from date field
+    date = data.get('date', '')
+    year_match = re.search(r'(\d{4})', str(date))
+    year = year_match.group(1) if year_match else 'n.d.'
+
+    # Extract library info
+    lib_type = library.get('type', 'user')  # 'user' or 'group'
+    lib_id = str(library.get('id', '0'))
+    item_key = item_data.get('key', 'UNKNOWN')
+
+    prefix = 'zu' if lib_type == 'user' else 'zg'
+
+    # Build scannable cite in EXACT ODF Scan format
+    # Format: {  | (Author, Year) |  |  |zu:lib:key}
+    # Note: TWO spaces after { and after each |
+    return f"{{  | ({author_str}, {year}) |  |  |{prefix}:{lib_id}:{item_key}}}"
+
+def is_item_key(key_string):
+    """Detect if a string looks like an item key vs citation key
+
+    Item keys are typically:
+    - 8 characters long
+    - Uppercase alphanumeric (may contain numbers)
+    - Examples: BQXYEY9E, VZ9JRQX6, EAZ6DMHC, 3VKIV5BL
+
+    Citation keys are typically:
+    - Longer (15-40 chars)
+    - camelCase or lowercase
+    - Examples: hijmansVeryHighResolution2005, smithAnalysis2020
+    """
+    # Item keys are short and contain uppercase letters
+    if len(key_string) == 8 and key_string.upper() == key_string:
+        return True
+
+    # Citation keys are longer and usually have lowercase
+    if len(key_string) > 10 or key_string.lower() == key_string:
+        return False
+
+    # Default to item key if short and mixed case
+    return len(key_string) <= 10
+
 def get_item_by_citekey(citekey):
-    """Get item data by citation key using BBT search"""
-    # Search for the specific citekey
-    results, err = bbt_call("item.search", {"terms": citekey})
-    if err:
-        return None, err
+    """Get item data by citation key OR item key (HYBRID APPROACH)
 
-    # Find exact match
-    for item in (results or []):
-        if item.get('citekey') == citekey or item.get('citation-key') == citekey:
-            return item, None
+    Automatically detects whether the key is:
+    - Citation key (from Better BibTeX) -> use BBT search
+    - Item key (Zotero internal) -> use Zotero API
 
-    return None, {"message": f"No item found with citekey: {citekey}"}
+    Args:
+        citekey: Either a citation key (e.g., 'hijmansVeryHighResolution2005')
+                 or an item key (e.g., 'BQXYEY9E', 'VZ9JRQX6')
+
+    Returns:
+        Tuple of (item_data, error) where item_data format depends on source:
+        - BBT: CSL-JSON format
+        - Zotero API: Zotero format (needs conversion)
+    """
+    # Detect whether this is an item key or citation key
+    if is_item_key(citekey):
+        logger.info(f"Detected item key: {citekey} - using Zotero API")
+        item, err = get_item_by_zotero_api(citekey)
+
+        if err:
+            return None, err
+
+        # Mark as coming from Zotero API so caller knows to use different formatter
+        item['_source'] = 'zotero_api'
+        return item, None
+
+    else:
+        logger.info(f"Detected citation key: {citekey} - using BBT search")
+        # Use BBT search for citation keys
+        results, err = bbt_call("item.search", {"terms": citekey})
+        if err:
+            return None, err
+
+        # Find matching citation key
+        for item in (results or []):
+            if item.get('citekey') == citekey or item.get('citation-key') == citekey:
+                item['_source'] = 'bbt'
+                return item, None
+
+        return None, {"message": f"No item found with citation key: {citekey}"}
 
 def format_scannable_cite(item, csl_format=True):
     """Format item as ODF scannable cite - EXACT format verified from working ODT files
@@ -195,19 +332,24 @@ def search_items():
 
 @app.route('/cite/<citekey>', methods=['GET'])
 def get_scannable_cite(citekey):
-    """Get scannable cite for a specific citation key"""
+    """Get scannable cite for a specific citation key OR item key (HYBRID)"""
     logger.info(f"Getting scannable cite for: {citekey}")
 
     item, err = get_item_by_citekey(citekey)
     if err:
         return jsonify({"error": err}), 404 if "not found" in str(err).lower() else 500
 
-    scannable = format_scannable_cite(item, csl_format=True)
+    # Check source and use appropriate formatter
+    if item.get('_source') == 'zotero_api':
+        scannable = format_scannable_cite_from_zotero_api(item)
+    else:
+        scannable = format_scannable_cite(item, csl_format=True)
+
     return jsonify({"citekey": citekey, "scannable": scannable})
 
 @app.route('/cite/batch', methods=['POST'])
 def get_scannable_cites_batch():
-    """Get scannable cites for multiple citation keys"""
+    """Get scannable cites for multiple citation keys OR item keys (HYBRID)"""
     data = request.json
     if not data:
         return jsonify({"error": "Missing JSON body"}), 400
@@ -225,7 +367,12 @@ def get_scannable_cites_batch():
             logger.warning(f"Could not find item with citekey {citekey}: {err}")
             continue
 
-        scannable = format_scannable_cite(item, csl_format=True)
+        # Check source and use appropriate formatter
+        if item.get('_source') == 'zotero_api':
+            scannable = format_scannable_cite_from_zotero_api(item)
+        else:
+            scannable = format_scannable_cite(item, csl_format=True)
+
         cites.append({
             "citekey": citekey,
             "scannable": scannable
@@ -246,17 +393,26 @@ def get_item_full(citekey):
 
 @app.route('/item/<citekey>/abstract', methods=['GET'])
 def get_abstract(citekey):
-    """Get just the abstract for an item"""
+    """Get just the abstract for an item (HYBRID)"""
     logger.info(f"Getting abstract for: {citekey}")
 
     item, err = get_item_by_citekey(citekey)
     if err:
         return jsonify({"error": err}), 404 if "not found" in str(err).lower() else 500
 
+    # Handle both BBT (CSL-JSON) and Zotero API formats
+    if item.get('_source') == 'zotero_api':
+        data = item.get('data', {})
+        title = data.get('title', '')
+        abstract = data.get('abstractNote', '')  # Zotero API uses 'abstractNote'
+    else:
+        title = item.get('title', '')
+        abstract = item.get('abstract', '')
+
     return jsonify({
         "citekey": citekey,
-        "title": item.get('title', ''),
-        "abstract": item.get('abstract', '')
+        "title": title,
+        "abstract": abstract
     })
 
 @app.route('/bibliography', methods=['POST'])
